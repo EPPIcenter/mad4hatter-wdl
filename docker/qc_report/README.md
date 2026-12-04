@@ -1,8 +1,12 @@
 # Building the QC Report Docker Image
 
-This image bundles everything `Mad4HatterQcReport.wdl` needs: R + Quarto + the
-plotting/report packages for `qc_report.qmd`, and Python +
-`pyops-service-toolkit` for `write_metrics_to_sample_table.py`.
+This image bundles everything `Mad4HatterQcReport.wdl` needs: R, the Quarto CLI,
+and `ampseqQC` installed from `EPPIcenter/ampseq-qc` ref `terra-prototype`
+(`ampseqQC::render_qc_report()` is the existing report function), plus Python
+and `pyops-service-toolkit` for `write_metrics_to_sample_table.py`.
+
+The image cannot be built until the `terra-prototype` branch of `ampseq-qc`
+exists on GitHub. Tag the built image `terra-prototype`.
 
 Terra/Cromwell workers run on `linux/amd64` GCP VMs. If you're building on an
 Apple Silicon Mac (M1/M2/M3/M4), Docker defaults to building an `arm64` image,
@@ -18,7 +22,7 @@ files from `bin/`:
 docker buildx build \
   --platform linux/amd64 \
   -f docker/qc_report/Dockerfile \
-  -t <your-registry>/mad4hatter-qc-report:<tag> \
+  -t us-central1-docker.pkg.dev/operations-portal-427515/qc-report/mad4hatter-qc-report:terra-prototype \
   --load \
   .
 ```

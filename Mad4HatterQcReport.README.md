@@ -1,8 +1,11 @@
 # Mad4HatterQcReport
 
 This workflow generates the QC report for a completed **Mad4hatter** run — which may span multiple
-batches — and writes per-sample QC metrics back onto the Terra `sample` (or `--entity-type`) data
-table. It takes the postprocessed outputs of `Mad4Hatter.wdl` (or `Mad4HatterQcOnly.wdl`) as input
+batches — by calling `ampseqQC::render_qc_report()`. Per-sample QC metrics are written to the
+Terra `library_sample` table. Flagged negative-control and polyclonal targets are written to
+`control_hit`. The HTML report link and the batch summary are written to `sequencing_run`.
+`run_decision`, `reviewer`, and `notes` are left unchanged, and specimen status is not updated.
+It takes the postprocessed outputs of `Mad4Hatter.wdl` (or `Mad4HatterQcOnly.wdl`) as input
 rather than FASTQs.
 
 ### Inputs:
@@ -30,8 +33,9 @@ rather than FASTQs.
 | **reaction_as_pool**                 | Whether to treat each pool as its own mPCR reaction, instead of deriving the reaction from the pool name.                                       | Boolean | No       | false                                                                                     |
 | **workspace_name**                   | Terra workspace name to write QC metrics back to. Detected from the running Terra submission if omitted.                                         | String  | No       | (detected)                                                                                |
 | **workspace_billing_project**        | Terra billing project (namespace) for `workspace_name`. Detected from the running Terra submission if omitted.                                   | String  | No       | (detected)                                                                                |
-| **sample_table**                     | Terra entity/table name to upsert per-sample QC metrics onto. Detected from the submission's root entity if omitted.                             | String  | No       | (detected)                                                                                |
-| **docker_image**                     | Docker image used for both the report-generation and sample-table-upload tasks.                                                                 | String  | No       | us-central1-docker.pkg.dev/operations-portal-427515/qc-report/mad4hatter-qc-report:latest |
+| **sample_table**                     | Terra entity/table name for per-sample QC metrics. Not taken from the submission root, so a launch from `sequencing_run` still writes `library_sample`. | String  | No       | library_sample                                                                            |
+| **sequencing_run_id**                | `sequencing_run` row for the HTML link, batch summary, and `control_hit` rows. Detected only when the submission root is that one row.          | String  | No       | (detected when launched from one sequencing_run)                                         |
+| **docker_image**                     | Docker image used for both the report-generation and table-upload tasks. The image installs `ampseq-qc` at ref `terra-prototype`.                 | String  | No       | us-central1-docker.pkg.dev/operations-portal-427515/qc-report/mad4hatter-qc-report:terra-prototype |
 
 ### Outputs:
 
@@ -51,15 +55,18 @@ rather than FASTQs.
 | **filtered_resmarker_microhaplotype_table** | Resistance marker microhaplotype table filtered the same way.               | File |
 | **sample_read_counts**                      | Postprocessed read count per sample.                                        | File |
 
-### Writes to the Terra sample table
+### Writes to Terra tables
 
-In addition to the file outputs above, this workflow upserts one row per sample onto the Terra
-`sample_table` (default `sample`), using the credentials of the Cromwell task's attached service
-account:
+In addition to the file outputs above, this workflow upserts rows using the credentials of the
+Cromwell task's attached service account.
+
+Per-sample metrics go to `sample_table` (default `library_sample`). A library-sample id is matched
+when it is `{sequencing_run_id}_{sample_name}` (a single `-` or `__` separator is also accepted),
+or when the row's attributes name that sample and that run. Unmatched names are skipped.
 
 | Column                       | Description                                                                                       |
 |------------------------------|---------------------------------------------------------------------------------------------------|
-| **library_sample_name**      | QC sample name without the sequencer suffix.                                                      |
+| **Library_sample_name**      | QC sample name without the sequencer suffix.                                                      |
 | **sample_type**              | `positive`, `negative`, `sample`, or `NA`, from the manifest.                                     |
 | **batch**                    | Batch, from the manifest.                                                                         |
 | **parasites_per_ul**         | Parasitemia, from the manifest.                                                                   |
@@ -78,3 +85,12 @@ per run) and the same value is written onto every sample belonging to that batch
 * **`NoControls`** — the batch has no positive controls, no negative controls, or neither.
 * **`CheckManually`** — the batch has both control types, but at least one of the `PASS` conditions
   above isn't met.
+
+The same per-batch values are written once, as `batch_summary`, onto the `sequencing_run` row,
+together with `qc_report_html` (the `gs://` URI of the report). `run_decision`, `reviewer`, and
+`notes` on that row are not written.
+
+Each negative-control target over the read threshold, and each polyclonal positive-control
+target, becomes one `control_hit` row for this sequencing run (`control`, `target`, `hit_type`,
+`reads`). A later QC pass deletes `control_hit` rows for this run that are no longer flagged.
+Hits on other runs are left in place.

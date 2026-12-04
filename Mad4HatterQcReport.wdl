@@ -33,40 +33,45 @@ workflow Mad4HatterQcReport {
         Boolean filter_wsaf_final_allele_table = true
         Boolean reaction_as_pool = false
 
-        # Terra workspace identifiers used to write QC status back onto the
-        # workspace's sample data table. If either is omitted, both are
-        # determined by introspecting the Terra environment this run is in.
+        # Terra workspace identifiers used to write QC status back. If either
+        # is omitted, both are determined by introspecting the Terra environment
+        # this run is in. sample_table is not detected: per-sample metrics
+        # always go to library_sample unless this input is set explicitly.
         String? workspace_name
         String? workspace_billing_project
 
         # Terra data table whose rows the per-sample QC metrics are written to.
-        # Detected from the submission's root entity when omitted.
-        String? sample_table
+        # Launching from a sequencing_run row must not replace this with that row.
+        String sample_table = "library_sample"
 
-        String docker_image = "us-central1-docker.pkg.dev/operations-portal-427515/qc-report/mad4hatter-qc-report:v1.0.3"
+        # sequencing_run row that receives the HTML link and batch summary.
+        # When omitted, taken from the submission root only if that root is a
+        # single sequencing_run. It is never used as sample_table.
+        String? sequencing_run_id
+
+        String docker_image = "us-central1-docker.pkg.dev/operations-portal-427515/qc-report/mad4hatter-qc-report:terra-prototype"
     }
 
-    # Determine the workspace we are running in when the caller did not say.
-    if (!defined(workspace_name) || !defined(workspace_billing_project) || !defined(sample_table)) {
+    # Workspace name and billing project are detected when the caller did not
+    # say. The same call can name the sequencing_run row this QC was launched
+    # from. That detected row is not the sample table.
+    if (!defined(workspace_name) || !defined(workspace_billing_project) || !defined(sequencing_run_id)) {
         call GetTerraEnvInfo.get_terra_env_info {}
 
-        if (!get_terra_env_info.is_running_on_terra) {
+        if ((!defined(workspace_name) || !defined(workspace_billing_project)) && !get_terra_env_info.is_running_on_terra) {
             call ErrorWithMessage.error_with_message as not_running_on_terra {
                 input:
-                    message = "Error: one or more of 'workspace_name', 'workspace_billing_project' and 'sample_table' was not provided, and this run is not on Terra so they cannot be determined automatically. Please provide them explicitly."
-            }
-        }
-
-        # The submission's root entity is what names the data table, so a
-        # workflow launched from file paths rather than from a data table has
-        # nothing to detect.
-        if (!defined(sample_table) && get_terra_env_info.is_running_on_terra && get_terra_env_info.sample_table == "") {
-            call ErrorWithMessage.error_with_message as no_sample_table {
-                input:
-                    message = "Error: 'sample_table' was not provided and this submission has no root entity to infer it from (it was most likely launched with inputs defined by file paths rather than from a data table). Please provide 'sample_table'."
+                    message = "Error: 'workspace_name' or 'workspace_billing_project' was not provided, and this run is not on Terra so they cannot be determined automatically. Please provide them explicitly. sample_table defaults to library_sample and is not inferred from the submission."
             }
         }
     }
+
+    # Unwrap before comparing. An uncalled detection task contributes nothing,
+    # and a root entity other than one sequencing_run contributes nothing.
+    String detected_root_type = select_first([get_terra_env_info.sample_table, ""])
+    String detected_root_id = select_first([get_terra_env_info.input_row_id, ""])
+    Boolean root_is_one_sequencing_run = detected_root_type == "sequencing_run" && detected_root_id != "" && detected_root_id == sub(detected_root_id, ",", "")
+    String detected_sequencing_run_id = if root_is_one_sequencing_run then detected_root_id else ""
 
     call GenerateQcReport.generate_qc_report {
         input:
@@ -99,9 +104,11 @@ workflow Mad4HatterQcReport {
             sample_read_counts = generate_qc_report.sample_read_counts,
             polyclonal_information = generate_qc_report.polyclonal_information,
             neg_control_information = generate_qc_report.neg_control_information,
+            qc_report_html = generate_qc_report.qc_report_html,
             workspace_name = select_first([workspace_name, get_terra_env_info.workspace_name]),
             workspace_billing_project = select_first([workspace_billing_project, get_terra_env_info.workspace_namespace]),
-            entity_type = select_first([sample_table, get_terra_env_info.sample_table]),
+            entity_type = sample_table,
+            sequencing_run_id = select_first([sequencing_run_id, detected_sequencing_run_id]),
             docker_image = docker_image
     }
 

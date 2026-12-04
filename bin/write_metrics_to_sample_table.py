@@ -1,71 +1,131 @@
 #!/usr/bin/env python3
-"""Upsert per-sample QC metrics onto a Terra workspace entity table.
+"""Upsert QC results onto the Terra tables for one sequencing run.
 
-Upserts one row per sample onto the `sample` (or --entity-type) table:
-library_sample_name (the QC sample name without the sequencer suffix),
-sample_type, batch, parasites_per_ul, sequencing_run (from the manifest),
-postprocessed_read_count (from sample_read_counts.csv), batch_pass (see
-compute_batch_pass_by_batch), Library_sample_qc_status (from
-reprep_repool_summary.csv, worst status across a sample's reactions), and
-mean_prop_good_loci (mean of prop_good_loci across all of a sample's
-reactions), via ops_utils' TerraWorkspace.upload_metadata_with_batch_upsert,
-using the credentials of the Cromwell task's attached service account.
+Per-sample metrics go to ``library_sample`` (or ``--entity-type``). Flagged
+negative-control and polyclonal targets become ``control_hit`` rows. The HTML
+report link and the per-batch summary go to ``sequencing_run``.
 
-A single run may contain multiple batches, so batch_pass is computed once
-per batch (not once per run) and looked up per sample by its manifest Batch.
+``run_decision``, ``reviewer``, and ``notes`` are never written. Specimen
+status is not updated.
 """
 
-import argparse
-import re
+from __future__ import annotations
 
-from ops_utils.csv_util import Csv
-from ops_utils.request_util import RunRequest
-from ops_utils.terra_util import TerraWorkspace
-from ops_utils.token_util import Token
+import argparse
+import glob
+import os
+import re
+from urllib.parse import quote
 
 # Worst-status wins when a sample has multiple reactions with different statuses.
 STATUS_RANK: dict[str, int] = {"reprep": 0, "repool": 1, "pass": 2}
 
 ManifestInfo = dict[str, str]
 
-# Kept in sync with the same check in qc_report.qmd. Unlike R's read.csv, this
-# CSV reader has no na.strings conversion, so a literal "NA" stays the string
-# "NA" here rather than becoming a missing value -- included in the allowed
-# set directly, rather than treated as "unset".
+# Kept in sync with ampseqQC::read_manifest(). Unlike R's read.csv, this CSV
+# reader has no na.strings conversion, so a literal "NA" stays the string "NA"
+# here rather than becoming a missing value.
 VALID_SAMPLE_TYPES: set[str] = {"positive", "negative", "sample", "NA"}
 
-# Kept in sync with standardise_name() in qc_report.qmd: only strips a
+# Kept in sync with ampseqQC::standardise_illumina_sample_name(): only strips a
 # trailing sequencer suffix (optionally with a lane suffix) when one is
 # actually present, so a manifest using the bare QC sample name is unaffected.
 SEQUENCER_SUFFIX = re.compile(r"_S\d+(_L\d+)?$")
 
+# A person sets these on sequencing_run after reading the report. QC must not.
+UNTOUCHED_RUN_COLUMNS = ("run_decision", "reviewer", "notes")
 
-def strip_sequencer_suffix(sample_name: str) -> str:
-    return SEQUENCER_SUFFIX.sub("", sample_name)
+CONTROL_HIT_ENTITY = "control_hit"
+SEQUENCING_RUN_ENTITY = "sequencing_run"
+SAMPLE_NAME_ATTRIBUTES = ("library_sample_name", "Library_sample_name", "sample_name")
+RUN_ATTRIBUTES = ("sequencing_run_id", "sequencing_run")
 
 
 def read_rows(file_path: str, delimiter: str) -> list[dict[str, str]]:
-    return Csv(file_path=file_path, delimiter=delimiter).create_list_of_dicts_from_tsv()
+    from ops_utils.csv_util import Csv
+
+    if os.path.getsize(file_path) == 0:
+        return []
+    return Csv(file_path=file_path, delimiter=delimiter).create_list_of_dicts_from_tsv() or []
 
 
-def resolve_terra_ids(sample_names: set[str], terra_ids: set[str]) -> dict[str, str]:
-    """QC sample_name -> the matching sample id already in the Terra table.
+def attribute_text(value: object) -> str:
+    """Flatten a Terra attribute that may be a string or an entity reference."""
+    if isinstance(value, dict):
+        for key in ("entityName", "entity_name", "name"):
+            if value.get(key):
+                return str(value[key])
+        return ""
+    if value is None:
+        return ""
+    return str(value)
 
-    Terra sample ids carry a sequencer suffix (e.g. 'Sample-D20_S803') that the
-    QC summary's sample_name lacks, and may also keep the lane suffix (e.g.
-    'Sample-D20_S803_L001'). A name matches an id that equals it exactly or
-    that is the name followed by '_S<digits>', optionally followed by
-    '_L<digits>'. Names with no match, or more than one, are left out (and
-    reported) rather than guessed at, so we never upsert a stray row next to
-    the real one.
+
+def entity_reference(entity_type: str, entity_name: str) -> dict[str, str]:
+    return {"entityType": entity_type, "entityName": entity_name}
+
+
+def _entity_matches_sample(entity: dict, sample_name: str) -> bool:
+    name = str(entity.get("name", ""))
+    suffix = name[len(sample_name):] if name.startswith(sample_name) else ""
+    if name == sample_name or SEQUENCER_SUFFIX.fullmatch(suffix):
+        return True
+    attributes = entity.get("attributes") or {}
+    return any(attribute_text(attributes.get(key)) == sample_name for key in SAMPLE_NAME_ATTRIBUTES)
+
+
+def _entity_matches_run(entity: dict, sequencing_run_id: str) -> bool:
+    if not sequencing_run_id:
+        return False
+    name = str(entity.get("name", ""))
+    if name.startswith(sequencing_run_id + "_") or name.startswith(sequencing_run_id + "-"):
+        return True
+    attributes = entity.get("attributes") or {}
+    return any(attribute_text(attributes.get(key)) == sequencing_run_id for key in RUN_ATTRIBUTES)
+
+
+def _composed_ids(sequencing_run_id: str, sample_name: str) -> set[str]:
+    if not sequencing_run_id:
+        return set()
+    return {
+        f"{sequencing_run_id}_{sample_name}",
+        f"{sequencing_run_id}-{sample_name}",
+        f"{sequencing_run_id}__{sample_name}",
+    }
+
+
+def resolve_terra_ids(
+    sample_names: set[str],
+    entities: list[dict],
+    sequencing_run_id: str = "",
+) -> dict[str, str]:
+    """QC sample_name -> the library_sample id already in the Terra table.
+
+    Library-sample ids include the sequencing run id plus the manifest sample
+    name (``{run}_{sample}``, with ``-`` or ``__`` also accepted). A row is
+    also matched when its attributes name that sample and that run. Names with
+    no match, or more than one, are left out rather than guessed at.
+
+    Without a sequencing run id, matching falls back to an exact id or an id
+    that is the sample name plus a sequencer suffix. That fallback is not used
+    once the run id is known, so a launch cannot attach this run's metrics to
+    a different prep of the same sample name.
     """
     resolved: dict[str, str] = {}
     for name in sorted(sample_names):
-        if name in terra_ids:
-            resolved[name] = name
-            continue
-        pattern = re.compile(rf"^{re.escape(name)}_S\d+(_L\d+)?$")
-        matches = sorted(terra_id for terra_id in terra_ids if pattern.match(terra_id))
+        sample_matches = [entity for entity in entities if _entity_matches_sample(entity, name)]
+        if sequencing_run_id:
+            composed = _composed_ids(sequencing_run_id, name)
+            chosen = [
+                entity
+                for entity in sample_matches
+                if _entity_matches_run(entity, sequencing_run_id) or entity.get("name") in composed
+            ]
+            chosen.extend(entity for entity in entities if entity.get("name") in composed and entity not in chosen)
+        else:
+            chosen = sample_matches
+
+        matches = sorted({str(entity.get("name", "")) for entity in chosen if entity.get("name")})
         if len(matches) == 1:
             resolved[name] = matches[0]
         elif matches:
@@ -95,7 +155,7 @@ def summarize_qc_status(summary_csv_path: str, terra_id_by_name: dict[str, str])
     for sample_name, status in worst_status_by_sample_name(summary_csv_path).items():
         terra_id = terra_id_by_name.get(sample_name)
         if terra_id is None:
-            raise ValueError(f"No Terra id found for sample_name '{sample_name}'")
+            continue
         per_sample[terra_id] = status
     return per_sample
 
@@ -109,7 +169,7 @@ def summarize_mean_prop_good_loci(summary_csv_path: str, terra_id_by_name: dict[
     for row in read_rows(summary_csv_path, delimiter=","):
         sample_name = terra_id_by_name.get(row["sample_name"])
         if sample_name is None:
-            raise ValueError(f"No Terra id found for sample_name '{row['sample_name']}'")
+            continue
         values_by_sample.setdefault(sample_name, []).append(float(row["prop_good_loci"]))
     return {sample_name: sum(values) / len(values) for sample_name, values in values_by_sample.items()}
 
@@ -117,9 +177,9 @@ def summarize_mean_prop_good_loci(summary_csv_path: str, terra_id_by_name: dict[
 def read_manifest(manifest_path: str) -> dict[str, ManifestInfo]:
     """sample_name -> {SampleType, Batch, Parasitemia, Run}. Run defaults to '' if absent from the manifest.
 
-    Keyed by the bare sample name (see strip_sequencer_suffix) so this lines up
-    with the bare names in terra_id_by_name regardless of whether the manifest
-    itself uses the bare name or the full Terra-style id.
+    Keyed by the manifest sample_name as written. ampseqQC keeps a manifest
+    name that already matches, so the summary uses that spelling rather than a
+    stripped one.
 
     generate_qc_report already validates SampleType before this script ever
     runs, so this shouldn't trigger in practice -- kept here for defense in
@@ -128,11 +188,10 @@ def read_manifest(manifest_path: str) -> dict[str, ManifestInfo]:
     manifest: dict[str, ManifestInfo] = {}
     invalid: list[tuple[str, str]] = []
     for row in read_rows(manifest_path, delimiter="\t"):
-        raw_sample_name = row["sample_name"]
-        sample_name = strip_sequencer_suffix(raw_sample_name)
+        sample_name = row["sample_name"]
         sample_type = row.get("SampleType", "")
         if sample_type not in VALID_SAMPLE_TYPES:
-            invalid.append((raw_sample_name, sample_type))
+            invalid.append((sample_name, sample_type))
         manifest[sample_name] = {
             "SampleType": sample_type,
             "Batch": row.get("Batch", ""),
@@ -199,6 +258,11 @@ def compute_batch_pass_by_batch(
     return batch_pass
 
 
+def format_batch_summary(batch_pass_by_batch: dict[str, str]) -> str:
+    """One string for the sequencing_run row. Batches stay distinct."""
+    return ", ".join(f"{batch}: {value}" for batch, value in sorted(batch_pass_by_batch.items()))
+
+
 def build_sample_row_data(
     qc_status_by_sample: dict[str, str],
     mean_prop_good_loci_by_sample: dict[str, float],
@@ -230,19 +294,240 @@ def build_sample_row_data(
     return row_data
 
 
+def control_hit_id(sequencing_run_id: str, hit_type: str, control: str, target: str) -> str:
+    """Terra entity names allow letters, numbers, underscores, dashes, and periods."""
+    raw = f"{sequencing_run_id}__{hit_type}__{control}__{target}"
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", raw)
+
+
+def build_control_hit_rows(
+    sequencing_run_id: str,
+    polyclonal_information_path: str,
+    neg_control_information_path: str,
+) -> list[dict]:
+    """One row per sequencing run, control, and target over the threshold.
+
+    Polyclonal tables repeat a target once per allele. Those rows collapse to
+    one hit. Reads are the negative-control read count, or the sum of allele
+    reads for a polyclonal target.
+    """
+    if not sequencing_run_id:
+        return []
+
+    hits: dict[tuple[str, str, str], dict] = {}
+
+    for row in read_rows(neg_control_information_path, delimiter=","):
+        control = row.get("sample_name", "")
+        target = row.get("target_name", "")
+        if not control or not target:
+            continue
+        key = (control, target, "contamination")
+        hits[key] = {
+            "control": control,
+            "target": target,
+            "hit_type": "contamination",
+            "reads": row.get("OutputPostprocessing", ""),
+        }
+
+    polyclonal_reads: dict[tuple[str, str], float] = {}
+    polyclonal_alleles: dict[tuple[str, str], str] = {}
+    for row in read_rows(polyclonal_information_path, delimiter=","):
+        control = row.get("sample_name", "")
+        target = row.get("target_name", "")
+        if not control or not target:
+            continue
+        key = (control, target)
+        try:
+            polyclonal_reads[key] = polyclonal_reads.get(key, 0.0) + float(row.get("reads") or 0)
+        except ValueError:
+            polyclonal_reads.setdefault(key, 0.0)
+        if row.get("NumASVs_Meeting_Threshold"):
+            polyclonal_alleles[key] = row["NumASVs_Meeting_Threshold"]
+
+    for (control, target), reads in polyclonal_reads.items():
+        hits[(control, target, "polyclonality")] = {
+            "control": control,
+            "target": target,
+            "hit_type": "polyclonality",
+            "reads": str(reads),
+            "n_alleles": polyclonal_alleles.get((control, target), ""),
+        }
+
+    rows: list[dict] = []
+    for (control, target, _hit_type), hit in sorted(hits.items()):
+        row = {
+            f"{CONTROL_HIT_ENTITY}_id": control_hit_id(sequencing_run_id, hit["hit_type"], control, target),
+            "sequencing_run": entity_reference(SEQUENCING_RUN_ENTITY, sequencing_run_id),
+            "control": hit["control"],
+            "target": hit["target"],
+            "hit_type": hit["hit_type"],
+            "reads": hit["reads"],
+        }
+        if hit.get("n_alleles"):
+            row["n_alleles"] = hit["n_alleles"]
+        rows.append(row)
+    return rows
+
+
+def gcs_uri_for_local_file(local_path: str) -> str | None:
+    """Recover the gs:// URI Cromwell localized this input from.
+
+    The write task sees a local path. Terra file attributes need the bucket URI.
+    """
+    if not local_path:
+        return None
+    if local_path.startswith("gs://"):
+        return local_path
+
+    needles = {local_path}
+    if os.path.exists(local_path):
+        needles.add(os.path.realpath(local_path))
+    basename = os.path.basename(local_path)
+    scripts: list[str] = []
+    for root in ("/cromwell_root", "/mnt/disks/cromwell_root", os.getcwd()):
+        if not os.path.isdir(root):
+            continue
+        scripts.extend(glob.glob(os.path.join(root, "**/gcs_localization.sh"), recursive=True))
+        scripts.extend(glob.glob(os.path.join(root, "**/gcs_delocalization.sh"), recursive=True))
+
+    def uris_on_line(line: str) -> list[str]:
+        return re.findall(r"gs://[^\s'\"]+", line)
+
+    path_hits: list[str] = []
+    name_hits: list[str] = []
+    for script in scripts:
+        try:
+            text = open(script, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            uris = [uri for uri in uris_on_line(line) if uri.endswith("/" + basename)]
+            if not uris:
+                continue
+            if any(needle in line for needle in needles):
+                path_hits.extend(uris)
+            elif basename in line:
+                name_hits.extend(uris)
+
+    for hits in (path_hits, name_hits):
+        unique = list(dict.fromkeys(hits))
+        if len(unique) == 1:
+            return unique[0]
+    return None
+
+
+def build_sequencing_run_row(sequencing_run_id: str, batch_summary: str, qc_report_html: str) -> dict[str, str] | None:
+    """HTML link and batch summary only. Review columns are not included."""
+    if not sequencing_run_id:
+        return None
+    row: dict[str, str] = {
+        f"{SEQUENCING_RUN_ENTITY}_id": sequencing_run_id,
+        "batch_summary": batch_summary,
+    }
+    html_uri = gcs_uri_for_local_file(qc_report_html)
+    if html_uri:
+        row["qc_report_html"] = html_uri
+    elif qc_report_html:
+        print(
+            f"WARNING: could not resolve a gs:// URI for '{qc_report_html}'; "
+            "qc_report_html was not written onto sequencing_run."
+        )
+    assert_review_columns_untouched([row])
+    return row
+
+
+def assert_review_columns_untouched(rows: list[dict]) -> None:
+    for row in rows:
+        overlap = set(row).intersection(UNTOUCHED_RUN_COLUMNS)
+        if overlap:
+            raise ValueError(
+                "QC write-back must leave run_decision, reviewer, and notes untouched; "
+                f"refusing to write {sorted(overlap)}."
+            )
+
+
+def control_hit_belongs_to_run(entity: dict, sequencing_run_id: str) -> bool:
+    attributes = entity.get("attributes") or {}
+    if attribute_text(attributes.get("sequencing_run")) == sequencing_run_id:
+        return True
+    if attribute_text(attributes.get("sequencing_run_id")) == sequencing_run_id:
+        return True
+    prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", sequencing_run_id) + "__"
+    return str(entity.get("name", "")).startswith(prefix)
+
+
+def list_entities(terra_workspace, entity_type: str) -> list[dict]:
+    try:
+        return terra_workspace.get_gcp_workspace_metrics(entity_type=entity_type, verbose=False) or []
+    except Exception as exc:
+        print(f"WARNING: could not list '{entity_type}' ({exc}); treating it as empty.")
+        return []
+
+
+def delete_stale_control_hits(terra_workspace, sequencing_run_id: str, keep_ids: set[str]) -> None:
+    """Drop control_hit rows for this run that this QC pass no longer flags.
+
+    A threshold change has to be able to clear a hit. Rows for other runs stay.
+    """
+    if not sequencing_run_id:
+        return
+    stale = [
+        str(entity.get("name", ""))
+        for entity in list_entities(terra_workspace, CONTROL_HIT_ENTITY)
+        if entity.get("name") and entity.get("name") not in keep_ids and control_hit_belongs_to_run(entity, sequencing_run_id)
+    ]
+    for entity_name in stale:
+        uri = (
+            f"{terra_workspace.terra_link}/workspaces/{quote(terra_workspace.billing_project, safe='')}/"
+            f"{quote(terra_workspace.workspace_name, safe='')}/entities/{CONTROL_HIT_ENTITY}/"
+            f"{quote(entity_name, safe='')}"
+        )
+        try:
+            response = terra_workspace.request_util.run_request(
+                uri=uri,
+                method="DELETE",
+                accept_return_codes=[200, 204, 404],
+            )
+        except Exception as exc:
+            print(f"WARNING: could not delete stale control_hit '{entity_name}' ({exc}).")
+            continue
+        if response.status_code not in (200, 204, 404):
+            print(
+                f"WARNING: could not delete stale control_hit '{entity_name}' "
+                f"(HTTP {response.status_code})."
+            )
+        else:
+            print(f"Deleted stale control_hit '{entity_name}'.")
+
+
 def main() -> None:
+    from ops_utils.request_util import RunRequest
+    from ops_utils.terra_util import TerraWorkspace
+    from ops_utils.token_util import Token
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--summary", required=True, help="Path to reprep_repool_summary.csv")
     parser.add_argument("--manifest", required=True, help="Path to the sample manifest TSV")
     parser.add_argument("--sample-read-counts", required=True, help="Path to sample_read_counts.csv")
     parser.add_argument("--polyclonal-information", required=True, help="Path to positive_control_polyclonal_info.csv")
     parser.add_argument("--neg-control-information", required=True, help="Path to negative_control_amplified_targets.csv")
+    parser.add_argument("--qc-report-html", default="", help="Rendered QC report; its gs:// URI is written to sequencing_run")
     parser.add_argument("--workspace-namespace", required=True, help="Terra billing project")
     parser.add_argument("--workspace-name", required=True, help="Terra workspace name")
-    parser.add_argument("--entity-type", default="sample", help="Terra entity type for per-sample rows (default: sample)")
+    parser.add_argument(
+        "--entity-type",
+        default="library_sample",
+        help="Terra entity type for per-sample rows (default: library_sample)",
+    )
+    parser.add_argument(
+        "--sequencing-run-id",
+        default="",
+        help="sequencing_run row this QC was launched from. Not inferred from the sample table.",
+    )
     args = parser.parse_args()
 
     id_column = f"{args.entity_type}_id"
+    sequencing_run_id = args.sequencing_run_id
     terra_workspace = TerraWorkspace(
         billing_project=args.workspace_namespace,
         workspace_name=args.workspace_name,
@@ -250,48 +535,80 @@ def main() -> None:
     )
 
     summary_names = {row["sample_name"] for row in read_rows(args.summary, delimiter=",")}
-    terra_ids = {
-        entity["name"]
-        for entity in terra_workspace.get_gcp_workspace_metrics(entity_type=args.entity_type, verbose=False)
-    }
-    terra_id_by_name = resolve_terra_ids(summary_names, terra_ids)
+    entities = list_entities(terra_workspace, args.entity_type)
+    terra_id_by_name = resolve_terra_ids(summary_names, entities, sequencing_run_id)
     name_by_terra_id = {terra_id: name for name, terra_id in terra_id_by_name.items()}
 
-    qc_status_by_sample = summarize_qc_status(args.summary, terra_id_by_name)
-    if not qc_status_by_sample:
-        print("No samples in summary CSV matched a Terra sample id; nothing to upsert.")
-        return
-
-    mean_prop_good_loci_by_sample = summarize_mean_prop_good_loci(args.summary, terra_id_by_name)
     manifest = read_manifest(manifest_path=args.manifest)
-    read_counts = read_sample_read_counts(sample_read_counts_path=args.sample_read_counts)
     batch_pass_by_batch = compute_batch_pass_by_batch(
         summary_csv_path=args.summary,
         polyclonal_information_path=args.polyclonal_information,
         neg_control_information_path=args.neg_control_information,
         manifest=manifest,
     )
+    batch_summary = format_batch_summary(batch_pass_by_batch)
 
-    sample_rows = build_sample_row_data(
-        qc_status_by_sample=qc_status_by_sample,
-        mean_prop_good_loci_by_sample=mean_prop_good_loci_by_sample,
-        name_by_terra_id=name_by_terra_id,
-        manifest=manifest,
-        read_counts=read_counts,
-        batch_pass_by_batch=batch_pass_by_batch,
-        id_column=id_column
+    table_data: dict = {}
+    qc_status_by_sample = summarize_qc_status(args.summary, terra_id_by_name)
+    if qc_status_by_sample:
+        mean_prop_good_loci_by_sample = summarize_mean_prop_good_loci(args.summary, terra_id_by_name)
+        read_counts = read_sample_read_counts(sample_read_counts_path=args.sample_read_counts)
+        sample_rows = build_sample_row_data(
+            qc_status_by_sample=qc_status_by_sample,
+            mean_prop_good_loci_by_sample=mean_prop_good_loci_by_sample,
+            name_by_terra_id=name_by_terra_id,
+            manifest=manifest,
+            read_counts=read_counts,
+            batch_pass_by_batch=batch_pass_by_batch,
+            id_column=id_column,
+        )
+        table_data[args.entity_type] = {"table_id_column": id_column, "row_data": sample_rows}
+    else:
+        print(f"No samples in summary CSV matched a Terra '{args.entity_type}' id; per-sample metrics were not written.")
+
+    control_rows = build_control_hit_rows(
+        sequencing_run_id=sequencing_run_id,
+        polyclonal_information_path=args.polyclonal_information,
+        neg_control_information_path=args.neg_control_information,
     )
-
-    response = terra_workspace.upload_metadata_with_batch_upsert(
-        table_data={
-            args.entity_type: {"table_id_column": id_column, "row_data": sample_rows},
+    if sequencing_run_id:
+        delete_stale_control_hits(
+            terra_workspace,
+            sequencing_run_id,
+            {row[f"{CONTROL_HIT_ENTITY}_id"] for row in control_rows},
+        )
+    if control_rows:
+        table_data[CONTROL_HIT_ENTITY] = {
+            "table_id_column": f"{CONTROL_HIT_ENTITY}_id",
+            "row_data": control_rows,
         }
-    )
-    batch_pass_summary = ", ".join(f"{batch}: {value}" for batch, value in sorted(batch_pass_by_batch.items()))
+
+    run_row = build_sequencing_run_row(sequencing_run_id, batch_summary, args.qc_report_html)
+    if run_row:
+        table_data[SEQUENCING_RUN_ENTITY] = {
+            "table_id_column": f"{SEQUENCING_RUN_ENTITY}_id",
+            "row_data": [run_row],
+        }
+    elif not sequencing_run_id:
+        print(
+            "No sequencing_run id was provided, so qc_report_html, batch_summary, and "
+            "control_hit were not written. Launch QC from one sequencing_run row, or pass "
+            "--sequencing-run-id. The sample table is never taken from that row."
+        )
+
+    if not table_data:
+        print("Nothing to upsert.")
+        return
+
+    for config in table_data.values():
+        assert_review_columns_untouched(config["row_data"])
+
+    response = terra_workspace.upload_metadata_with_batch_upsert(table_data=table_data)
     print(
-        f"Upserted QC metrics for {len(sample_rows)} samples onto '{args.entity_type}' in "
-        f"{args.workspace_namespace}/{args.workspace_name} (HTTP {response.status_code}). "
-        f"BatchPass by batch: {batch_pass_summary}."
+        f"Upserted QC metrics for {len(table_data.get(args.entity_type, {}).get('row_data', []))} "
+        f"samples onto '{args.entity_type}' in {args.workspace_namespace}/{args.workspace_name} "
+        f"(HTTP {response.status_code}). Batch summary: {batch_summary}. "
+        f"control_hit rows: {len(control_rows)}."
     )
 
 

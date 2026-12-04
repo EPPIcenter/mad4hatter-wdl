@@ -127,7 +127,7 @@ Every set row in this workspace carries its manifest in a **`qc_manifest`** colu
 1. Navigate to the **"Workflows"** tab and select **`02_AmpliconPanelQcReport`**.
 2. Select the same `YOUR_TABLE_set` table and the set row you ran `01_Mad4Hatter` or `01_PfPhast` on.
 3. Configure the inputs. The seven file inputs (`sample_coverage`, `amplicon_coverage`, `allele_data`, `allele_table_collapsed`, `amplicon_info`, `resmarker_table`, `resmarker_microhaplotype_table`) are all available on the sample set row and should be set to `this.{column_name}`, e.g. `this.allele_data`. Add the `manifest` file.
-4. **Leave `workspace_name`, `workspace_billing_project` and `sample_table` empty** unless you need to override them. The workflow detects the workspace it is running in and the data table the run was launched from. See the "Workspace and table detection" section below.
+4. **Leave `workspace_name` and `workspace_billing_project` empty** unless you need to override them. The workflow detects the workspace it is running in. Leave `sample_table` empty as well: it defaults to `library_sample` and is not taken from the row you launched on. Launching from a `sequencing_run` row writes the report link and batch summary to that run, and does not treat the run as the sample table. See the "Workspace and table detection" section below.
 5. Click **"Launch"**.
 6. When it finishes, review `qc_report_html` and the per-sample QC columns written onto your data table before continuing.
 
@@ -201,21 +201,22 @@ Three inputs control which samples are reported, in order of precedence:
 
 ## Workspace and table detection
 
-`02_AmpliconPanelQcReport` and `03_ExtractDrugResistanceMarkers` write back into your data tables, so they need to know which workspace and which table to write to. **Both now detect this automatically** and all of the following inputs are optional:
+`02_AmpliconPanelQcReport` and `03_ExtractDrugResistanceMarkers` write back into your data tables, so they need to know which workspace and which table to write to. Workspace name and billing project are detected when omitted. `02` does not detect its sample table: that input defaults to `library_sample`. `03` still detects `sample_table` from the submission root.
 
 | Input | Workflow | Detected from |
 |---|---|---|
 | `workspace_name` | `02`, `03` | the Terra workspace the submission is running in |
 | `workspace_billing_project` (`02`) / `billing_project` (`03`) | `02`, `03` | the Terra billing project of that workspace |
-| `sample_table` | `02`, `03` | the submission's root entity — a run launched on `mad4hatter_sample_set` resolves to `mad4hatter_sample` |
+| `sample_table` | `02` | not detected. The default is `library_sample`. A launch from `sequencing_run` does not use that row as the sample table. |
+| `sample_table` | `03` | the submission's root entity — a run launched on `mad4hatter_sample_set` resolves to `mad4hatter_sample` |
 | `workspace_bucket` | `03` | the workspace bucket, when it cannot be read off the output paths |
 
 Provide a value only to override the detected one. Two cases to be aware of:
 
 * If you launch a run **outside Terra** without providing these, the workflow fails with a message naming the inputs it needs, rather than writing to the wrong place.
-* `sample_table` is derived from the submission's **root entity**, so a run launched with inputs defined by file paths rather than from a data table has nothing to infer from. In that case provide `sample_table` explicitly.
+* For `03_ExtractDrugResistanceMarkers`, `sample_table` is derived from the submission's **root entity**, so a run launched with inputs defined by file paths rather than from a data table has nothing to infer from. In that case provide `sample_table` explicitly. `02_AmpliconPanelQcReport` does not do this: its sample table stays `library_sample` unless you set the input.
 
-Row ids are matched before anything is written: a specimen named `SRR26819135` is matched to the existing row `SRR26819135_S1_L001`, so the real row is updated rather than a new, half-empty row being created beside it. Specimens with no match, or more than one, are skipped and reported in the task log.
+Row ids are matched before anything is written. For `02_AmpliconPanelQcReport` the library-sample id is `{sequencing_run_id}_{sample_name}` (a `-` or `__` separator is also accepted), or a row whose attributes name that sample and that sequencing run. For `03_ExtractDrugResistanceMarkers`, a specimen named `SRR26819135` is matched to the existing row `SRR26819135_S1_L001`, so the real row is updated rather than a new, half-empty row being created beside it. Names with no match, or more than one, are skipped and reported in the task log.
 
 ## Pool Options
 
@@ -361,7 +362,7 @@ Generates the QC report for one completed `01_Mad4Hatter` run, produces filtered
 | **manifest**                         | Sample manifest TSV (`sample_name`, `SampleType`, `Batch`, `Column`, `Row`, `Parasitemia`; `Run` used for `sequencing_run` when present).        | File    | Yes      | - |
 | **workspace_name**                   | Terra workspace whose data table is updated. Detected from the running submission when omitted.                                                  | String? | No       | (detected) |
 | **workspace_billing_project**        | Terra billing project (namespace) for `workspace_name`. Detected from the running submission when omitted.                                       | String? | No       | (detected) |
-| **sample_table**                     | Terra data table to upsert per-sample QC metrics onto. Detected from the submission's root entity when omitted.                                  | String? | No       | (detected) |
+| **sample_table**                     | Terra data table to upsert per-sample QC metrics onto. Defaults to `library_sample` and is not inferred from the submission root.                  | String  | No       | library_sample |
 | **standardise_sample_name**          | Whether to strip the sequencer suffix (e.g. `_S1`) from sample names before matching to the manifest.                                           | Boolean | No       | true |
 | **read_threshold**                   | Minimum reads for a target to be considered successfully amplified.                                                                             | Int     | No       | 100 |
 | **read_filter**                      | Minimum reads for an ASV to be counted when assessing positive-control polyclonality.                                                           | Int     | No       | 0 |
@@ -373,7 +374,7 @@ Generates the QC report for one completed `01_Mad4Hatter` run, produces filtered
 | **long_target_threshold**            | Amplicon length (bp, including primers) above which a target is excluded from the QC loci.                                                      | Int     | No       | 275 |
 | **filter_wsaf_final_allele_table**   | Whether the filtered outputs also require within-sample allele frequency > `af_filter` in addition to reads > `read_filter`.                     | Boolean | No       | true |
 | **reaction_as_pool**                 | Whether to treat each pool as its own mPCR reaction, instead of deriving the reaction from the pool name.                                        | Boolean | No       | false |
-| **docker_image**                     | Docker image used for both the report-generation and data-table-upload tasks.                                                                    | String  | No       | us-central1-docker.pkg.dev/operations-portal-427515/qc-report/mad4hatter-qc-report:v1.0.3 |
+| **docker_image**                     | Docker image used for both the report-generation and data-table-upload tasks. Installs `ampseq-qc` ref `terra-prototype`.                         | String  | No       | us-central1-docker.pkg.dev/operations-portal-427515/qc-report/mad4hatter-qc-report:terra-prototype |
 
 Advanced, task-level overrides also exist (`get_terra_env_info.namespace`, `get_terra_env_info.workspace`) for forcing the detected workspace. Leave them empty under normal use.
 
@@ -397,7 +398,7 @@ Advanced, task-level overrides also exist (`get_terra_env_info.namespace`, `get_
 
 ##### Writes directly into data tables:
 
-In addition to the file outputs above, this workflow upserts one row per sample onto `sample_table`, using the credentials of the Cromwell task's attached service account. Row ids are matched to the existing table before writing (see the "Workspace and table detection" section above).
+In addition to the file outputs above, this workflow upserts one row per sample onto `sample_table` (default `library_sample`), using the credentials of the Cromwell task's attached service account. Row ids are matched to the existing table before writing (see the "Workspace and table detection" section above). The HTML link (`qc_report_html`) and `batch_summary` are written to the `sequencing_run` row. `run_decision`, `reviewer`, and `notes` are not written. Each flagged negative-control or polyclonal target is written to `control_hit`. Specimen status is not updated.
 
 | Column                       | Description                                                                                       |
 |------------------------------|---------------------------------------------------------------------------------------------------|
@@ -520,13 +521,15 @@ Two of these workflows write into your data tables as a side effect, over the Te
 | Source | Table written | Columns |
 |---|---|---|
 | `01_Mad4Hatter` / `01_PfPhast` | none | — |
-| `02_AmpliconPanelQcReport` | per-sample table (`sample_table`) | `Library_sample_name`, `Library_sample_qc_status`, `mean_prop_good_loci`, `postprocessed_read_count`, `batch_pass`, `sample_type`, `batch`, `parasites_per_ul`, `sequencing_run` |
+| `02_AmpliconPanelQcReport` | `library_sample` (`sample_table`) | `Library_sample_name`, `Library_sample_qc_status`, `mean_prop_good_loci`, `postprocessed_read_count`, `batch_pass`, `sample_type`, `batch`, `parasites_per_ul`, `sequencing_run` |
+| `02_AmpliconPanelQcReport` | `sequencing_run` | `qc_report_html`, `batch_summary` (`run_decision`, `reviewer`, and `notes` are not written) |
+| `02_AmpliconPanelQcReport` | `control_hit` | one row per flagged control and target: `sequencing_run`, `control`, `target`, `hit_type`, `reads` |
 | `03_ExtractDrugResistanceMarkers` | per-sample table (`sample_table`) | `resmarker_<gene>_<aa_position>`, one per called gene/position |
 | `04_GenerateReport` | none — it **reads** the table | *(consumes the columns above)* |
 
 Three things to know about these writes:
 
-1. **They are upserts, and they never clear.** Rows with a matching row id are updated; other rows and columns are left unchanged. A value sitting in a `resmarker_*` column may therefore be from an earlier run where that locus was covered — a later run with dropout will not blank it.
+1. **They are upserts.** Rows with a matching row id are updated; other rows and columns are left unchanged. `02` does delete `control_hit` rows for the sequencing run that are no longer over the threshold; hits on other runs stay. A value sitting in a `resmarker_*` column may therefore be from an earlier run where that locus was covered — a later run with dropout will not blank it. `run_decision`, `reviewer`, and `notes` are never written by QC.
 2. **A blank `resmarker_*` cell means "no call", not "wild type".** Reference-matching positions are reported explicitly with their amino acid letter, so an empty cell means the specimen had no observed allele at that target, typically amplicon dropout or reads removed by the upstream filters. Use `loci_covered_by_target_samples_info` to distinguish the two.
 3. **Four of the `02` columns come from your manifest**, not from the QC computation: `sample_type`, `batch`, `parasites_per_ul` and `sequencing_run`. If your table already holds the same facts under different names, you will end up with both.
 

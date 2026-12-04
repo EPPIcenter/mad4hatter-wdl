@@ -374,7 +374,7 @@ Generates the QC report for one completed `01_Mad4Hatter` run, produces filtered
 | **long_target_threshold**            | Amplicon length (bp, including primers) above which a target is excluded from the QC loci.                                                      | Int     | No       | 275 |
 | **filter_wsaf_final_allele_table**   | Whether the filtered outputs also require within-sample allele frequency > `af_filter` in addition to reads > `read_filter`.                     | Boolean | No       | true |
 | **reaction_as_pool**                 | Whether to treat each pool as its own mPCR reaction, instead of deriving the reaction from the pool name.                                        | Boolean | No       | false |
-| **docker_image**                     | Docker image used for both the report-generation and data-table-upload tasks. Installs `ampseq-qc` ref `terra-prototype`.                         | String  | No       | us-central1-docker.pkg.dev/operations-portal-427515/qc-report/mad4hatter-qc-report:terra-prototype |
+| **docker_image**                     | Docker image used for both the report-generation and data-table-upload tasks. Installs `ampseq-qc` ref `terra-prototype`.                         | String  | No       | ghcr.io/eppicenter/mad4hatter-wdl:terra-prototype |
 
 Advanced, task-level overrides also exist (`get_terra_env_info.namespace`, `get_terra_env_info.workspace`) for forcing the detected workspace. Leave them empty under normal use.
 

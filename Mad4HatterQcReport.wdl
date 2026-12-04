@@ -49,7 +49,7 @@ workflow Mad4HatterQcReport {
         # single sequencing_run. It is never used as sample_table.
         String? sequencing_run_id
 
-        String docker_image = "us-central1-docker.pkg.dev/operations-portal-427515/qc-report/mad4hatter-qc-report:terra-prototype"
+        String docker_image = "ghcr.io/eppicenter/mad4hatter-wdl:terra-prototype"
     }
 
     # Workspace name and billing project are detected when the caller did not

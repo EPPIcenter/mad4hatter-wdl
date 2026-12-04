@@ -35,7 +35,7 @@ rather than FASTQs.
 | **workspace_billing_project**        | Terra billing project (namespace) for `workspace_name`. Detected from the running Terra submission if omitted.                                   | String  | No       | (detected)                                                                                |
 | **sample_table**                     | Terra entity/table name for per-sample QC metrics. Not taken from the submission root, so a launch from `sequencing_run` still writes `library_sample`. | String  | No       | library_sample                                                                            |
 | **sequencing_run_id**                | `sequencing_run` row for the HTML link, batch summary, and `control_hit` rows. Detected only when the submission root is that one row.          | String  | No       | (detected when launched from one sequencing_run)                                         |
-| **docker_image**                     | Docker image used for both the report-generation and table-upload tasks. The image installs `ampseq-qc` at ref `terra-prototype`.                 | String  | No       | us-central1-docker.pkg.dev/operations-portal-427515/qc-report/mad4hatter-qc-report:terra-prototype |
+| **docker_image**                     | Docker image used for both the report-generation and table-upload tasks. The image installs `ampseq-qc` at ref `terra-prototype`.                 | String  | No       | ghcr.io/eppicenter/mad4hatter-wdl:terra-prototype |
 
 ### Outputs:
 
